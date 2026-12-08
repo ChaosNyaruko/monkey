@@ -1,0 +1,90 @@
+ ▐▛███▛█   Claude Code v2.1.339
+▝▜██████▀  Opus 5.5 · Claude Team
+ ▝▝   ▝▝   ~/github/monkey
+
+
+❯ if i want to build a "debugger" for this language from bottom up, it's a      
+  interpreted language, so i don't think it will be very complicated? what do   
+  you suggest?                                                                  
+
+  Ran 3 shell commands · 1 failed (ctrl+o to expand)
+
+⏺ 你的判断基本对。这个项目是 tree-walking 解释器：eval.Eval 是一个递归的大
+  switch，所以做调试器不用碰字节码和指令地址，比 gdb
+  那类简单得多。真正要花功夫的是三件事：位置信息、单步的语义、调用栈的建模。
+
+  我看了一下代码，按从底向上的顺序建议这样做：
+
+  第 0 步：先补位置信息（现在完全没有）
+
+  token.Token 现在只有 Type 和 Literal，lexer 也只记录
+  position，没有行号和列号。不先补这个，断点就没地方打。
+
+  - 给 Token 加 Line, Col（或者 Pos{Line, Col}）。lexer 在 readChar 里遇到 \n
+    就把行号加一。
+  - AST 节点基本都带着 Token，所以位置会自然跟过去。
+  - 坑：宏。 ast.Modify 和 quote/unquote 会生成新节点，这些节点没有源码位置。要
+    么沿用调用宏那一处的位置，要么把它们标成 synthetic，调试时跳过。
+
+  第 1 步：在 Eval 入口加一个钩子
+
+  var Hook Debugger // nil 表示不调试，开销几乎为零
+
+  func Eval(node ast.Node, env *object.Environment) (object.Object, error) {
+      if Hook != nil && isStmt(node) {
+          Hook.Before(node, env)   // 在这里阻塞，就等于“暂停”
+      }
+      switch node := node.(type) { ... }
+  }
+
+  - 只在语句边界停（ExpressionStatement、LetStatement、ReturnStatement）。每个子
+    表达式都停的话，单步会非常烦。
+  - 暂停可以直接同步实现：在 Before 里从 stdin 读命令，读到 continue 或 step 就
+    return。Go 的调用栈本身就保存着现场，不需要 goroutine 或 channel。等以后要接
+    IDE 了，再改成 channel。
+
+  第 2 步：显式维护调用栈
+
+  Go 的递归栈对用户是不可见的，所以要自己记一份：
+
+  type Frame struct { FnName string; CallPos token.Pos; Env *object.Environment
+  }
+
+  在 applyFunction 里 push，返回时 defer pop。有了它，下面这些就都有了：
+  - bt（打印调用栈）
+  - 单步的三种语义，全靠比较栈深度：
+    - step in：下一条语句就停
+    - step over：下一条语句，并且 depth <= 当前深度 才停
+    - step out：depth < 当前深度 才停
+    - continue：只在断点行停
+
+  第 3 步：查看变量和求值表达式
+
+  - object.Environment 要加一个遍历方法，比如 Vars()，再暴露
+    parent，这样才能沿作用域链列出所有局部变量和外层变量。
+  - print <expr>：直接复用 lexer → parser → Eval，在暂停时的 env
+    里求值。注意两点：求值期间先把 Hook 关掉，否则会递归触发断点；另外 let
+    这类表达式会修改环境，有副作用。
+
+  第 4 步：出错时自动停下
+
+  现在 Eval 出错就是返回 error。可以在 error
+  第一次产生的地方带上位置和当前调用栈。到这一步，这个功能就已经比 eval err: ...
+  好用很多，算是性价比最高的一个。
+
+  第 5 步（可选）：接 DAP
+
+  把调试器核心（断点、步进状态、栈帧）和前端（CLI）分开。以后实现 Debug Adapter
+  Protocol，就能直接用 VS Code 或 nvim-dap 的图形界面调试
+  Monkey。核心逻辑不用改，只多一层协议转换。
+
+  ---
+
+  建议的里程碑： 先做第 0、1、2 步，配一个最简单的 CLI（b <line> / s / n / c /
+  bt / p <expr>），在 main.go 里加一个 -d flag
+  来启用。全部做完大概几百行代码。做完以后再决定要不要上 DAP。
+
+  需要的话，我可以先帮你做第 0 步：给 lexer 和 token
+  加上行列号，并处理宏生成节点的位置。
+
+✻ Cooked for 30s · done 5:16 PM
